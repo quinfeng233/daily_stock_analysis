@@ -2261,6 +2261,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             logger.info("Configured not to run analysis immediately (RUN_IMMEDIATELY=false)")
 
+        # ── 报告数字校验：拿报告里的指数表格与真实行情比对，不通过时发告警邮件 ──
+        # 由 scripts/verify_report_data.py 实现；失败或未找到报告都不影响主流程。
+        try:
+            import os as _os
+            import subprocess as _sp
+            if _os.getenv("ENABLE_REPORT_DATA_VERIFY", "true").strip().lower() not in {"0", "false", "no", "off"}:
+                _script = Path(__file__).resolve().parent / "scripts" / "report_data_guard.py"
+                if _script.exists():
+                    _sp.run([sys.executable, str(_script), "--notify"], timeout=300, check=False)
+        except Exception as _ve:
+            logger.warning(f"报告数字校验步骤异常（已忽略）：{_ve}")
+
         logger.info("\nProgram execution completed")
 
         # 如果启用了服务且是非定时任务模式，保持程序运行
