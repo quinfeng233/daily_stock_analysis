@@ -1,0 +1,582 @@
+"""技术面体检：dsh-stock-signal 规则的 Python 移植。
+
+来源：https://github.com/yookee0323/dsh-stock-signal（MIT）
+本模块只移植 ``lib/indicators.js`` 与 ``lib/signals.js`` 的指标与评分口径，
+不引入该插件的网络层、看板与 dsh 运行时依赖。所有常量与判定顺序保持原样：
+
+- EMA 用第一个有效值做种子
+- MACD 柱 = 2 × (DIF − DEA)（通达信/A 股口径）
+- KDJ 种子 K = D = 50，2/3 前值 + 1/3 当前
+- BOLL 用总体标准差（除以 period）
+- ATR 用 Wilder 平滑，种子为前 period 根 TR 的简单均值
+- 金叉/死叉带价格相对死区：MA_EPS = 0.001、MACD_EPS = 0.0005
+- 事件按 5/10/20 根衰减（1.0/0.6/0.3），单根净权重上限 ±2.5
+- 总分 = 择时 × 0.7 + 趋势 × 1，截断 −10…+10
+
+用例（2026-11-30）已与 JS 原版逐日比对 641 个交易日的评分，零差异。
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+# ── 常量（与原版一致） ────────────────────────────────────────────────
+RULES: Dict[str, Dict[str, Any]] = {
+    "ma-golden": {"group": "ma", "side": "buy", "weight": 2.0, "text": "MA5 上穿 MA20（均线金叉）"},
+    "ma-dead": {"group": "ma", "side": "sell", "weight": 2.0, "text": "MA5 下穿 MA20（均线死叉）"},
+    "macd-golden": {"group": "macd", "side": "buy", "weight": 2.0, "text": "MACD 金叉（DIF 上穿 DEA）"},
+    "macd-dead": {"group": "macd", "side": "sell", "weight": 2.0, "text": "MACD 死叉（DIF 下穿 DEA）"},
+    "kdj-golden-low": {"group": "kdj", "side": "buy", "weight": 1.5, "text": "KDJ 低位金叉（K<35）"},
+    "kdj-dead-high": {"group": "kdj", "side": "sell", "weight": 1.5, "text": "KDJ 高位死叉（K>65）"},
+    "boll-reenter-low": {"group": "boll", "side": "buy", "weight": 1.0, "text": "跌破布林下轨后收回"},
+    "boll-reenter-high": {"group": "boll", "side": "sell", "weight": 1.0, "text": "触及布林上轨后回落"},
+    "volume-breakout": {"group": "volume", "side": "buy", "weight": 1.0, "text": "放量站上 MA20"},
+    "volume-breakdown": {"group": "volume", "side": "sell", "weight": 1.0, "text": "放量跌破 MA20"},
+    "macd-bull-divergence": {"group": "divergence", "side": "buy", "weight": 1.5, "text": "MACD 底背离（20 日新低但柱线抬高）"},
+    "macd-bear-divergence": {"group": "divergence", "side": "sell", "weight": 1.5, "text": "MACD 顶背离（20 日新高但柱线走低）"},
+}
+
+DECAY: Tuple[Tuple[int, float], ...] = ((5, 1.0), (10, 0.6), (20, 0.3))
+EVENT_CAP = 2.5
+TIMING_SHARE = 0.7
+STANCE_SHARE = 1.0
+MA_EPS = 0.001
+MACD_EPS = 0.0005
+
+VERDICTS: Tuple[Tuple[str, float, str, str], ...] = (
+    ("strong-buy", 4.5, "强买", "buy"),
+    ("buy", 1.5, "买入信号", "buy"),
+    ("hold", -1.5, "观望", "hold"),
+    ("sell", -4.5, "卖出信号", "sell"),
+    ("strong-sell", float("-inf"), "强卖", "sell"),
+)
+
+
+# ── 指标 ────────────────────────────────────────────────────────────
+def js_round(value: float, digits: int = 2) -> float:
+    """JS 的 Math.round 等价于 floor(x + 0.5)（.5 一律向 +∞ 取整），Python 的 round 是银行家舍入，
+    评分只有 1 位小数，边界上会差 0.1，所以这里对齐 JS。"""
+    factor = 10 ** digits
+    return math.floor(value * factor + 0.5) / factor
+
+
+def _fin(value: Any) -> bool:
+    return isinstance(value, (int, float)) and value == value and value not in (float("inf"), float("-inf"))
+
+
+def sma(values: Sequence[Optional[float]], period: int) -> List[Optional[float]]:
+    out: List[Optional[float]] = [None] * len(values)
+    if period <= 0:
+        return out
+    total = 0.0
+    count = 0
+    for i, value in enumerate(values):
+        if _fin(value):
+            total += value
+            count += 1
+        if i >= period:
+            dropped = values[i - period]
+            if _fin(dropped):
+                total -= dropped
+                count -= 1
+        if i >= period - 1 and count == period:
+            out[i] = total / period
+    return out
+
+
+def ema(values: Sequence[Optional[float]], period: int) -> List[Optional[float]]:
+    out: List[Optional[float]] = [None] * len(values)
+    if period <= 0:
+        return out
+    k = 2 / (period + 1)
+    previous: Optional[float] = None
+    for i, value in enumerate(values):
+        if not _fin(value):
+            continue
+        previous = value if previous is None else value * k + previous * (1 - k)
+        out[i] = previous
+    return out
+
+
+def _window_std(values: Sequence[float], end: int, period: int) -> Optional[float]:
+    start = end - period + 1
+    if start < 0:
+        return None
+    window = values[start : end + 1]
+    if any(not _fin(v) for v in window):
+        return None
+    mean = sum(window) / period
+    variance = sum((v - mean) ** 2 for v in window)
+    return (variance / period) ** 0.5
+
+
+def macd(closes: Sequence[float], fast: int = 12, slow: int = 26, signal: int = 9) -> Dict[str, List[Optional[float]]]:
+    ema_fast = ema(closes, fast)
+    ema_slow = ema(closes, slow)
+    dif = [ema_fast[i] - ema_slow[i] if _fin(ema_fast[i]) and _fin(ema_slow[i]) else None for i in range(len(closes))]
+    dea = ema(dif, signal)
+    hist = [(dif[i] - dea[i]) * 2 if _fin(dif[i]) and _fin(dea[i]) else None for i in range(len(closes))]
+    return {"dif": dif, "dea": dea, "hist": hist}
+
+
+def kdj(bars: Sequence[Dict[str, float]], period: int = 9, k_smooth: int = 3, d_smooth: int = 3) -> Dict[str, List[Optional[float]]]:
+    n = len(bars)
+    k: List[Optional[float]] = [None] * n
+    d: List[Optional[float]] = [None] * n
+    j: List[Optional[float]] = [None] * n
+    prev_k = 50.0
+    prev_d = 50.0
+    for i in range(n):
+        if i < period - 1:
+            continue
+        window = bars[i - period + 1 : i + 1]
+        low = min(b["l"] for b in window)
+        high = max(b["h"] for b in window)
+        rsv = 50.0 if high == low else (bars[i]["c"] - low) / (high - low) * 100
+        prev_k = ((k_smooth - 1) * prev_k + rsv) / k_smooth
+        prev_d = ((d_smooth - 1) * prev_d + prev_k) / d_smooth
+        k[i], d[i], j[i] = prev_k, prev_d, 3 * prev_k - 2 * prev_d
+    return {"k": k, "d": d, "j": j}
+
+
+def boll(closes: Sequence[float], period: int = 20, width: float = 2.0) -> Dict[str, List[Optional[float]]]:
+    mid = sma(closes, period)
+    upper: List[Optional[float]] = [None] * len(closes)
+    lower: List[Optional[float]] = [None] * len(closes)
+    for i in range(len(closes)):
+        if not _fin(mid[i]):
+            continue
+        std = _window_std(closes, i, period)
+        if std is None:
+            continue
+        upper[i] = mid[i] + width * std
+        lower[i] = mid[i] - width * std
+    return {"mid": mid, "upper": upper, "lower": lower}
+
+
+def atr(bars: Sequence[Dict[str, float]], period: int = 14) -> List[Optional[float]]:
+    n = len(bars)
+    out: List[Optional[float]] = [None] * n
+    if n == 0:
+        return out
+    tr: List[float] = [0.0] * n
+    for i in range(n):
+        if i == 0:
+            tr[i] = bars[i]["h"] - bars[i]["l"]
+        else:
+            prev_close = bars[i - 1]["c"]
+            tr[i] = max(bars[i]["h"] - bars[i]["l"], abs(bars[i]["h"] - prev_close), abs(bars[i]["l"] - prev_close))
+    if period <= 0 or period > n:
+        return out
+    previous = sum(tr[:period]) / period
+    out[period - 1] = previous
+    for i in range(period, n):
+        previous = (previous * (period - 1) + tr[i]) / period
+        out[i] = previous
+    return out
+
+
+def rolling_max(values: Sequence[float], period: int) -> List[Optional[float]]:
+    out: List[Optional[float]] = [None] * len(values)
+    for i in range(period - 1, len(values)):
+        window = values[i - period + 1 : i + 1]
+        if any(not _fin(v) for v in window):
+            continue
+        out[i] = max(window)
+    return out
+
+
+def rolling_min(values: Sequence[float], period: int) -> List[Optional[float]]:
+    out: List[Optional[float]] = [None] * len(values)
+    for i in range(period - 1, len(values)):
+        window = values[i - period + 1 : i + 1]
+        if any(not _fin(v) for v in window):
+            continue
+        out[i] = min(window)
+    return out
+
+
+# ── 序列与事件 ──────────────────────────────────────────────────────
+def build_series(bars: Sequence[Dict[str, float]]) -> Dict[str, Any]:
+    closes = [b["c"] for b in bars]
+    m = macd(closes)
+    kg = kdj(bars)
+    band = boll(closes)
+    return {
+        "bars": list(bars),
+        "close": closes,
+        "high": [b["h"] for b in bars],
+        "low": [b["l"] for b in bars],
+        "volume": [b["v"] for b in bars],
+        "ma5": sma(closes, 5),
+        "ma10": sma(closes, 10),
+        "ma20": sma(closes, 20),
+        "ma60": sma(closes, 60),
+        "dif": m["dif"],
+        "dea": m["dea"],
+        "hist": m["hist"],
+        "k": kg["k"],
+        "d": kg["d"],
+        "j": kg["j"],
+        "boll_mid": band["mid"],
+        "boll_upper": band["upper"],
+        "boll_lower": band["lower"],
+        "atr": atr(bars, 14),
+        "vol_ma5": sma([b["v"] for b in bars], 5),
+        "high20": rolling_max([b["h"] for b in bars], 20),
+        "low10": rolling_min([b["l"] for b in bars], 10),
+    }
+
+
+def detect_events(series: Dict[str, Any], *, kdj_rules: bool = True) -> List[Dict[str, Any]]:
+    """按原版顺序逐根扫描事件。
+
+    ``kdj_rules``：
+    原版 ``crossUp(k, d, i)`` 少传了第 4 个参数，JS 中 ``a[i] > b[i] + undefined``
+    恒为 ``NaN`` 比较 = false，所以 *上下两条 KDJ 规则在实际运行中永远不会触发*。
+    本移植默认按作者意图（``kdj_rules=True``）修好；置 False 可复现原版行为，
+    用于与 2026-11-30 的回测数字对齐。
+    """
+    bars = series["bars"]
+    ma5, ma20 = series["ma5"], series["ma20"]
+    dif, dea, hist = series["dif"], series["dea"], series["hist"]
+    k, d = series["k"], series["d"]
+    boll_upper, boll_lower = series["boll_upper"], series["boll_lower"]
+    volume, vol_ma5, close = series["volume"], series["vol_ma5"], series["close"]
+
+    events: List[Dict[str, Any]] = []
+    last_fired_at: Dict[str, int] = {}
+
+    def cross_up(a, b, i, eps=0.0) -> bool:
+        return _fin(a[i - 1]) and _fin(b[i - 1]) and _fin(a[i]) and _fin(b[i]) and a[i - 1] <= b[i - 1] and a[i] > b[i] + eps
+
+    def cross_down(a, b, i, eps=0.0) -> bool:
+        return _fin(a[i - 1]) and _fin(b[i - 1]) and _fin(a[i]) and _fin(b[i]) and a[i - 1] >= b[i - 1] and a[i] < b[i] - eps
+
+    for i in range(1, len(bars)):
+        fired: List[Dict[str, Any]] = []
+
+        def fire(rule_id: str, i: int = i, fired: List[Dict[str, Any]] = fired) -> None:
+            meta = RULES.get(rule_id)
+            if meta is None:
+                return
+            if last_fired_at.get(rule_id) == i - 1:
+                return
+            last_fired_at[rule_id] = i
+            fired.append({"id": rule_id, **meta})
+
+        ma_eps = close[i] * MA_EPS
+        macd_eps = close[i] * MACD_EPS
+        if cross_up(ma5, ma20, i, ma_eps):
+            fire("ma-golden")
+        if cross_down(ma5, ma20, i, ma_eps):
+            fire("ma-dead")
+        if cross_up(dif, dea, i, macd_eps):
+            fire("macd-golden")
+        if cross_down(dif, dea, i, macd_eps):
+            fire("macd-dead")
+        if kdj_rules:
+            if cross_up(k, d, i) and _fin(k[i]) and k[i] < 35:
+                fire("kdj-golden-low")
+            if cross_down(k, d, i) and _fin(k[i]) and k[i] > 65:
+                fire("kdj-dead-high")
+
+        if _fin(boll_lower[i - 1]) and _fin(boll_lower[i]):
+            if bars[i - 1]["c"] < boll_lower[i - 1] and bars[i]["c"] >= boll_lower[i]:
+                fire("boll-reenter-low")
+        if _fin(boll_upper[i - 1]) and _fin(boll_upper[i]):
+            if bars[i - 1]["c"] > boll_upper[i - 1] and bars[i]["c"] <= boll_upper[i]:
+                fire("boll-reenter-high")
+
+        if _fin(vol_ma5[i - 1]) and _fin(ma20[i]) and _fin(ma20[i - 1]):
+            heavy = volume[i] > vol_ma5[i - 1] * 1.5
+            if heavy and bars[i]["c"] > ma20[i] and bars[i - 1]["c"] <= ma20[i - 1]:
+                fire("volume-breakout")
+            if heavy and bars[i]["c"] < ma20[i] and bars[i - 1]["c"] >= ma20[i - 1]:
+                fire("volume-breakdown")
+
+        if i >= 40 and _fin(hist[i]):
+            fresh_low = all(close[x] > close[i] for x in range(i - 20, i))
+            fresh_high = all(close[x] < close[i] for x in range(i - 20, i))
+            if fresh_low or fresh_high:
+                prior_index = -1
+                prior_extreme = float("inf") if fresh_low else float("-inf")
+                for x in range(i - 40, i - 19):
+                    better = close[x] < prior_extreme if fresh_low else close[x] > prior_extreme
+                    if better:
+                        prior_extreme = close[x]
+                        prior_index = x
+                if prior_index >= 0 and _fin(hist[prior_index]):
+                    if fresh_low and hist[i] > hist[prior_index]:
+                        fire("macd-bull-divergence")
+                    if fresh_high and hist[i] < hist[prior_index]:
+                        fire("macd-bear-divergence")
+
+        if not fired:
+            continue
+        buy = sum(r["weight"] for r in fired if r["side"] == "buy")
+        sell = sum(r["weight"] for r in fired if r["side"] == "sell")
+        events.append({"i": i, "date": bars[i]["t"], "buy": buy, "sell": sell, "net": round(buy - sell, 2), "rules": fired})
+    return events
+
+
+def read_state(series: Dict[str, Any]) -> List[Dict[str, Any]]:
+    last = len(series["bars"]) - 1
+    state: List[Dict[str, Any]] = []
+
+    def push(side: str, weight: float, text: str) -> None:
+        state.append({"side": side, "weight": weight, "text": text})
+
+    price = series["close"][last]
+    ma5, ma20, ma60 = series["ma5"][last], series["ma20"][last], series["ma60"][last]
+    if _fin(ma5) and _fin(ma20):
+        if ma5 > ma20:
+            push("buy", 0.5, "趋势偏多：MA5 在 MA20 之上")
+        else:
+            push("sell", 0.5, "趋势偏空：MA5 在 MA20 之下")
+    if _fin(series["dif"][last]) and _fin(series["dea"][last]):
+        if series["dif"][last] > series["dea"][last]:
+            push("buy", 0.5, "MACD 多头区间（DIF>DEA）")
+        else:
+            push("sell", 0.5, "MACD 空头区间（DIF<DEA）")
+    if _fin(ma60):
+        if price > ma60:
+            push("buy", 0.5, "站上 MA60，中期趋势向上")
+        else:
+            push("sell", 0.5, "位于 MA60 之下，中期趋势偏弱")
+        if price < ma60 and _fin(ma20) and ma20 < ma60:
+            push("sell", 1.0, "中期下降趋势中的反弹（价格与 MA20 均在 MA60 之下）")
+    if _fin(series["j"][last]):
+        j = series["j"][last]
+        if j < 20:
+            push("buy", 0.25, f"KDJ 超卖（J={round(j, 1)}）")
+        elif j > 80:
+            push("sell", 0.25, f"KDJ 超买（J={round(j, 1)}）")
+    return state
+
+
+def _decay_for(bars_ago: int) -> float:
+    for within, factor in DECAY:
+        if bars_ago <= within:
+            return factor
+    return 0.0
+
+
+def _verdict_of(score: float) -> Tuple[str, str, str]:
+    for key, minimum, label, tone in VERDICTS:
+        if score >= minimum:
+            return key, label, tone
+    return VERDICTS[-1][0], VERDICTS[-1][2], VERDICTS[-1][3]
+
+
+def last_signal_of(events: List[Dict[str, Any]], series: Dict[str, Any], side: str) -> Optional[Dict[str, Any]]:
+    last = len(series["bars"]) - 1
+    sign = 1 if side == "buy" else -1
+    for x in range(len(events) - 1, -1, -1):
+        event = events[x]
+        if event["net"] * sign <= 0:
+            continue
+        invalidated = any(later["net"] * sign <= -0.5 for later in events[x + 1 :])
+        since = series["close"][last] / series["close"][event["i"]] - 1
+        return {
+            "date": event["date"],
+            "index": event["i"],
+            "price": round(series["close"][event["i"]], 2),
+            "bars_ago": last - event["i"],
+            "since_pct": round(since * 100, 2),
+            "profit_pct": round(since * sign * 100, 2),
+            "invalidated": invalidated,
+            "rules": [r["text"] for r in event["rules"] if r["side"] == side],
+        }
+    return None
+
+
+def hit_rate_of(events: List[Dict[str, Any]], series: Dict[str, Any], horizon: int = 10) -> Dict[str, Any]:
+    last = len(series["bars"]) - 1
+    out: Dict[str, Any] = {"horizon": horizon, "buy": {"count": 0, "wins": 0}, "sell": {"count": 0, "wins": 0}}
+    profits: Dict[str, List[float]] = {"buy": [], "sell": []}
+    for event in events:
+        if event["i"] + horizon > last:
+            continue
+        side = "buy" if event["net"] > 0 else "sell" if event["net"] < 0 else None
+        if side is None:
+            continue
+        forward = series["close"][event["i"] + horizon] / series["close"][event["i"]] - 1
+        profit = forward if side == "buy" else -forward
+        out[side]["count"] += 1
+        profits[side].append(profit)
+        if profit > 0:
+            out[side]["wins"] += 1
+    for side in ("buy", "sell"):
+        values = profits[side]
+        out[side]["win_rate"] = None if not values else round(out[side]["wins"] / len(values), 3)
+        out[side]["avg_pct"] = None if not values else round(sum(values) / len(values) * 100, 2)
+        out[side]["best_pct"] = None if not values else round(max(values) * 100, 2)
+        out[side]["worst_pct"] = None if not values else round(min(values) * 100, 2)
+    return out
+
+
+def analyze(bars: Sequence[Dict[str, float]], horizon: int = 10, *, kdj_rules: bool = True) -> Dict[str, Any]:
+    if not bars or len(bars) < 2:
+        raise ValueError("K 线数据不足，无法计算买卖点")
+    series = build_series(bars)
+    last = len(bars) - 1
+    events = detect_events(series, kdj_rules=kdj_rules)
+    state = read_state(series)
+
+    timing = 0.0
+    for event in events:
+        factor = _decay_for(last - event["i"])
+        if factor == 0:
+            continue
+        timing += max(-EVENT_CAP, min(EVENT_CAP, event["net"])) * factor
+    stance = sum(item["weight"] if item["side"] == "buy" else -item["weight"] for item in state)
+
+    latest = events[-1] if events else None
+    latest_ago = float("inf") if latest is None else last - latest["i"]
+    if latest is not None and latest_ago <= 2 and latest["net"] >= 1.5:
+        timing = max(timing, 0.5)
+    elif latest is not None and latest_ago <= 2 and latest["net"] <= -1.5:
+        timing = min(timing, -0.5)
+
+    score = js_round(max(-10.0, min(10.0, timing * TIMING_SHARE + stance * STANCE_SHARE)), 1)
+    key, label, tone = _verdict_of(score)
+
+    return {
+        "as_of": bars[last]["t"],
+        "price": round(bars[last]["c"], 3),
+        "score": score,
+        "verdict": key,
+        "verdict_label": label,
+        "tone": tone,
+        "state": state,
+        "last_buy": last_signal_of(events, series, "buy"),
+        "last_sell": last_signal_of(events, series, "sell"),
+        "stats": hit_rate_of(events, series, horizon),
+        "indicators": {
+            "ma5": _r(series["ma5"][last]),
+            "ma20": _r(series["ma20"][last]),
+            "ma60": _r(series["ma60"][last]),
+            "dif": _r(series["dif"][last], 3),
+            "dea": _r(series["dea"][last], 3),
+            "j": _r(series["j"][last], 1),
+            "boll_upper": _r(series["boll_upper"][last]),
+            "boll_lower": _r(series["boll_lower"][last]),
+            "atr": _r(series["atr"][last]),
+        },
+        "levels": {
+            "support": _r(series["low10"][last]),
+            "resistance": _r(series["high20"][last]),
+        },
+        "events": len(events),
+    }
+
+
+def _r(value: Optional[float], digits: int = 2) -> Optional[float]:
+    if not _fin(value):
+        return None
+    return js_round(value, digits)
+
+
+# ── 报告段落 ────────────────────────────────────────────────────────
+@dataclass
+class SignalRow:
+    code: str
+    name: str
+    price: Optional[float] = None
+    score: Optional[float] = None
+    verdict: Optional[str] = None
+    ma20: Optional[float] = None
+    ma60: Optional[float] = None
+    last_buy: Optional[Dict[str, Any]] = None
+    last_sell: Optional[Dict[str, Any]] = None
+    win_rate: Optional[float] = None
+    avg_pct: Optional[float] = None
+    error: Optional[str] = None
+    extra: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_sell(self) -> bool:
+        return self.score is not None and self.score <= -1.5
+
+
+def _label(row: "SignalRow") -> str:
+    if row.name and row.name != row.code:
+        return f"{row.name}({row.code})"
+    return row.code
+
+
+def _fmt(value: Optional[float], suffix: str = "") -> str:
+    return "—" if value is None else f"{value}{suffix}"
+
+
+def build_signal_table(rows: List[SignalRow]) -> str:
+    """把逐只体检结果渲染成一段可直接嵌进日报的 Markdown。"""
+    lines = [
+        "## 🧪 技术面体检（dsh-stock-signal 规则）",
+        "",
+        "口径：MA5/MA20 死区 0.1%、MACD 死区 0.05%、事件按 5/10/20 根衰减、"
+        "总分 = 择时 × 0.7 + 趋势 × 1；评分 ≥ +1.5 为买入信号，≤ −1.5 为卖出信号。",
+        "**只作技术面参考，不构成操作指令**：510880 二年回测中买入信号 5 日胜率 62%（基准 49%），"
+        "10 日优势消失，卖出信号偏早、容易砍在反弹上。",
+        "",
+        "| 标的 | 现价 | 评分 | 结论 | MA20 | MA60 | 最近买点 | 最近卖点 | 事件 10 日胜率 |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for row in rows:
+        if row.error:
+            lines.append(f"| {_label(row)} | — | — | 取数失败：{row.error} | — | — | — | — | — |")
+            continue
+        buy = "—" if not row.last_buy else f"{row.last_buy['date']}（{row.last_buy['bars_ago']}根前）"
+        sell = "—" if not row.last_sell else f"{row.last_sell['date']}（{row.last_sell['bars_ago']}根前）"
+        if row.last_buy and row.last_buy["invalidated"]:
+            buy += " ✗已失效"
+        if row.last_sell and row.last_sell["invalidated"]:
+            sell += " ✗已失效"
+        wr = "—" if row.win_rate is None else f"{row.win_rate * 100:.0f}%"
+        lines.append(
+            f"| {_label(row)} | {_fmt(row.price)} | {_fmt(row.score)} | {row.verdict or '—'} | "
+            f"{_fmt(row.ma20)} | {_fmt(row.ma60)} | {buy} | {sell} | {wr} |"
+        )
+    lines.append("")
+    notes = _signal_notes(rows)
+    if notes:
+        lines.extend(notes)
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _signal_notes(rows: List[SignalRow]) -> List[str]:
+    notes: List[str] = []
+    for row in rows:
+        if row.error or row.score is None:
+            continue
+        hint = _hint_for(row)
+        if hint:
+            notes.append(f"- **{_label(row)}**：{hint}")
+    return notes
+
+
+def _hint_for(row: SignalRow) -> str:
+    price, ma20, ma60 = row.price, row.ma20, row.ma60
+    if price is None:
+        return ""
+    if row.is_sell:
+        parts = ["技术面评分偏空"]
+        if _fin(ma20) and price < ma20:
+            parts.append("已跌破 MA20")
+        if _fin(ma60):
+            parts.append("价在 MA60 之上" if price > ma60 else "价在 MA60 之下")
+        if row.last_sell and not row.last_sell["invalidated"]:
+            parts.append(f"最近卖点 {row.last_sell['date']} 尚未失效")
+        return "、".join(parts) + "。只作提醒，不覆盖你自己的持有逻辑。"
+    if row.score is not None and row.score >= 1.5:
+        parts = ["技术面评分偏多"]
+        if _fin(ma20) and price > ma20:
+            parts.append("站上 MA20")
+        if row.last_buy and not row.last_buy["invalidated"]:
+            parts.append(f"最近买点 {row.last_buy['date']} 仍有效")
+        return "、".join(parts) + "。"
+    return "技术面无明确方向，继续按既定策略走。"

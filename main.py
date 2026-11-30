@@ -840,6 +840,114 @@ def _resolve_daily_market_context_target_date(
     )
 
 
+def _technical_signal_section(results: Any, stock_codes: Any) -> str:
+    """技术面体检段落：dsh-stock-signal 规则在自选上的逐只读数。
+
+    取数走项目自己的 DataFetcherManager（与主流程同源），任何异常都被吞掉，
+    失败时返回空串，不影响报告主流程与推送。
+    """
+    if os.getenv("ENABLE_TECHNICAL_SIGNAL", "true").strip().lower() in {"0", "false", "no", "off"}:
+        return ""
+    codes: List[str] = []
+    seen = set()
+    for code in list(stock_codes or []):
+        key = str(code)
+        if key and key not in seen:
+            seen.add(key)
+            codes.append(key)
+    if not codes:
+        return ""
+    try:
+        from src.stock_signal import SignalRow, analyze, build_signal_table
+    except Exception as exc:  # pragma: no cover - 模块缺失时静默跳过
+        logger.debug("技术面体检模块不可用，跳过：%s", exc)
+        return ""
+    try:
+        from data_provider.base import DataFetcherManager
+        manager = DataFetcherManager()
+    except Exception as exc:
+        logger.warning("技术面体检：数据管理器初始化失败，跳过：%s", exc)
+        return ""
+
+    names: Dict[str, str] = {}
+    for item in list(results or []):
+        code = str(getattr(item, "code", "") or "")
+        name = str(getattr(item, "name", "") or "")
+        if code and name:
+            names[code] = name
+
+    rows: List[Any] = []
+    for code in codes[:8]:
+        row = SignalRow(code=code, name=names.get(code, code))
+        try:
+            df, _source = manager.get_daily_data(code, days=420)
+            if df is None or len(df) < 60:
+                row.error = "历史不足 60 根"
+                rows.append(row)
+                continue
+            bars = [
+                {
+                    "t": str(rec.get("date", ""))[:10],
+                    "o": float(rec.get("open", 0) or 0),
+                    "h": float(rec.get("high", 0) or 0),
+                    "l": float(rec.get("low", 0) or 0),
+                    "c": float(rec.get("close", 0) or 0),
+                    "v": float(rec.get("volume", 0) or 0),
+                }
+                for rec in df.to_dict("records")
+                if float(rec.get("close", 0) or 0) > 0
+            ]
+            if len(bars) < 60:
+                row.error = "有效 K 线不足 60 根"
+                rows.append(row)
+                continue
+            reading = analyze(bars, 10)
+            row.price = reading["price"]
+            row.score = reading["score"]
+            row.verdict = reading["verdict_label"]
+            row.ma20 = reading["indicators"]["ma20"]
+            row.ma60 = reading["indicators"]["ma60"]
+            row.last_buy = reading["last_buy"]
+            row.last_sell = reading["last_sell"]
+            stats_buy = reading["stats"]["buy"]
+            row.win_rate = stats_buy.get("win_rate")
+            row.avg_pct = stats_buy.get("avg_pct")
+            row.extra = {"stats": reading["stats"], "as_of": reading["as_of"]}
+        except Exception as exc:
+            logger.debug("技术面体检 %s 取数失败：%s", code, exc)
+            row.error = "取数失败"
+        rows.append(row)
+
+    if not rows:
+        return ""
+    try:
+        return build_signal_table(rows)
+    except Exception as exc:
+        logger.warning("技术面体检渲染失败：%s", exc)
+        return ""
+
+
+def _append_section_to_report_file(section: str) -> None:
+    """把段落追加到本地报告文件，保证 artifact 与邮件正文一致。"""
+    if not section:
+        return
+    try:
+        report_dir = Path(__file__).resolve().parent / "reports"
+        if not report_dir.exists():
+            return
+        candidates = sorted(report_dir.glob("report_*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not candidates:
+            return
+        target = candidates[0]
+        text = target.read_text(encoding="utf-8")
+        if "技术面体检" in text:
+            return
+        target.write_text(text.rstrip() + "\n\n---\n\n" + section.rstrip() + "\n", encoding="utf-8")
+        logger.info("技术面体检已追加到本地报告：%s", target.name)
+    except Exception as exc:
+        logger.debug("技术面体检追加本地报告失败（已忽略）：%s", exc)
+
+
 def _market_review_report_text(review_result: Any) -> str:
     if review_result is None:
         return ""
@@ -1312,7 +1420,11 @@ def run_full_analysis(
                 )
                 parts.append(f"# 🚀 个股决策仪表盘\n\n{dashboard_content}")
             if parts:
+                signal_section = _technical_signal_section(results, stock_codes)
+                if signal_section:
+                    parts.append(signal_section)
                 combined_content = "\n\n---\n\n".join(parts)
+                _append_section_to_report_file(signal_section)
                 if pipeline.notifier.is_available():
                     if pipeline.notifier.send(combined_content, email_send_to_all=True, route_type="report"):
                         logger.info("Sent merged notification (stocks + market review)")
