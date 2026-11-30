@@ -935,6 +935,6 @@ def build_section(
         row.levels = dict(reading.get("levels") or {})
         row.extra = {"as_of": reading["as_of"], "stats": reading["stats"], "baseline": reading.get("baseline")}
         rows.append(row)
-    if not rows:
-        return ""
+    if not rows or all(row.error for row in rows):
+        return ""  # 全部取数失败就别贴一段全是「取数失败」的表
     return build_signal_table(rows)
