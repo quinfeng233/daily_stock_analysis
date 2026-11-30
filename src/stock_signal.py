@@ -560,6 +560,7 @@ class SignalRow:
     avg_pct: Optional[float] = None
     events_n: Optional[int] = None
     base_win_rate: Optional[float] = None
+    base_avg_pct: Optional[float] = None
     reasons: List[Dict[str, Any]] = field(default_factory=list)
     counter: List[Dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
@@ -640,25 +641,30 @@ def build_signal_table(rows: List[SignalRow]) -> str:
 
 
 def _edge_note(rows: List[SignalRow]) -> str:
-    """让数据自己说话：本组事件胜率相对基准到底有没有超额。"""
+    """让数据自己说话：胜率、幅度分别和同区间基准比，别把「命中率持平」误读成「没优势」。"""
     pairs = [
-        (r, r.win_rate - r.base_win_rate)
+        (r, r.win_rate - r.base_win_rate, (r.avg_pct or 0) - (r.base_avg_pct or 0))
         for r in rows
         if not r.error and r.win_rate is not None and r.base_win_rate is not None
     ]
     if not pairs:
         return ""
-    best = max(pairs, key=lambda item: item[1])
-    avg = sum(edge for _, edge in pairs) / len(pairs)
-    if best[1] < 0.03:
+    wr_best = max(pairs, key=lambda item: item[1])
+    avg_mean = sum(item[2] for item in pairs) / len(pairs)
+    if wr_best[1] >= 0.03:
         return (
-            f"本组事件胜率与基准基本持平（平均 {avg * 100:+.1f} 个百分点，"
-            f"最好的一只 {best[0].name} 也只有 {best[1] * 100:+.1f} 个百分点），"
-            "说明这套规则在这几只上没有可验证的超额，只当状态描述用。"
+            f"{wr_best[0].name}（{wr_best[0].code}）事件胜率高出基准 {wr_best[1] * 100:+.1f} 个百分点，"
+            f"本组平均幅度差 {avg_mean:+.2f} 个百分点；超额只在个别标的上出现，不要外推。"
+        )
+    if avg_mean >= 0.5:
+        return (
+            f"命中率与基准持平（最好的一只差 {wr_best[1] * 100:+.1f} 个百分点），"
+            f"但平均幅度高出基准 {avg_mean:+.2f} 个百分点/10 日：它抓的是「赚得略多一点」，不是「猜得更准」，"
+            "量小，别当方向灯。"
         )
     return (
-        f"本组里 {best[0].name}（{best[0].code}）事件胜率高出基准 {best[1] * 100:+.1f} 个百分点，"
-        f"其余平均 {avg * 100:+.1f}；超额只出现在个别标的上，不要外推。"
+        f"命中率（最好的一只差 {wr_best[1] * 100:+.1f}）与平均幅度（{avg_mean:+.2f} 个百分点）都接近基准，"
+        "这套规则在这几只上没有可验证的超额，只当状态描述用。"
     )
 
 
@@ -772,6 +778,7 @@ def build_section(
         row.avg_pct = stats_buy.get("avg_pct")
         row.events_n = stats_buy.get("count")
         row.base_win_rate = reading.get("baseline", {}).get("win_rate")
+        row.base_avg_pct = reading.get("baseline", {}).get("avg_pct")
         row.reasons = list(reading.get("reasons") or [])
         row.counter = list(reading.get("counter") or [])
         row.extra = {"as_of": reading["as_of"], "stats": reading["stats"], "baseline": reading.get("baseline")}
