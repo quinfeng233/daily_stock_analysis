@@ -4863,5 +4863,5 @@ class StockAnalysisPipeline:
                 return report
             return report.rstrip() + "\n\n---\n\n" + section.rstrip() + "\n"
         except Exception as exc:  # noqa: BLE001
-            logger.warning("技术面体检段落生成失败（已忽略）：%s", exc)
+            logger.warning("technical signal section generation failed (ignored): %s", exc)
             return report

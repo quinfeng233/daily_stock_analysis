@@ -2271,7 +2271,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if _script.exists():
                     _sp.run([sys.executable, str(_script), "--notify"], timeout=300, check=False)
         except Exception as _ve:
-            logger.warning(f"报告数字校验步骤异常（已忽略）：{_ve}")
+            logger.warning(f"Report data verification step failed (ignored): {_ve}")
 
         logger.info("\nProgram execution completed")
 
