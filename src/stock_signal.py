@@ -326,34 +326,34 @@ def read_state(series: Dict[str, Any]) -> List[Dict[str, Any]]:
     last = len(series["bars"]) - 1
     state: List[Dict[str, Any]] = []
 
-    def push(side: str, weight: float, text: str) -> None:
-        state.append({"side": side, "weight": weight, "text": text})
+    def push(side: str, weight: float, text: str, state_id: str = "state") -> None:
+        state.append({"id": state_id, "group": state_id, "side": side, "weight": weight, "text": text, "bars_ago": 0})
 
     price = series["close"][last]
     ma5, ma20, ma60 = series["ma5"][last], series["ma20"][last], series["ma60"][last]
     if _fin(ma5) and _fin(ma20):
         if ma5 > ma20:
-            push("buy", 0.5, "趋势偏多：MA5 在 MA20 之上")
+            push("buy", 0.5, "趋势偏多：MA5 在 MA20 之上", "state-ma-bull")
         else:
-            push("sell", 0.5, "趋势偏空：MA5 在 MA20 之下")
+            push("sell", 0.5, "趋势偏空：MA5 在 MA20 之下", "state-ma-bear")
     if _fin(series["dif"][last]) and _fin(series["dea"][last]):
         if series["dif"][last] > series["dea"][last]:
-            push("buy", 0.5, "MACD 多头区间（DIF>DEA）")
+            push("buy", 0.5, "MACD 多头区间（DIF>DEA）", "state-macd-bull")
         else:
-            push("sell", 0.5, "MACD 空头区间（DIF<DEA）")
+            push("sell", 0.5, "MACD 空头区间（DIF<DEA）", "state-macd-bear")
     if _fin(ma60):
         if price > ma60:
-            push("buy", 0.5, "站上 MA60，中期趋势向上")
+            push("buy", 0.5, "站上 MA60，中期趋势向上", "state-ma60-bull")
         else:
-            push("sell", 0.5, "位于 MA60 之下，中期趋势偏弱")
+            push("sell", 0.5, "位于 MA60 之下，中期趋势偏弱", "state-ma60-bear")
         if price < ma60 and _fin(ma20) and ma20 < ma60:
-            push("sell", 1.0, "中期下降趋势中的反弹（价格与 MA20 均在 MA60 之下）")
+            push("sell", 1.0, "中期下降趋势中的反弹（价格与 MA20 均在 MA60 之下）", "state-downtrend-bounce")
     if _fin(series["j"][last]):
         j = series["j"][last]
         if j < 20:
-            push("buy", 0.25, f"KDJ 超卖（J={round(j, 1)}）")
+            push("buy", 0.25, f"KDJ 超卖（J={round(j, 1)}）", "state-kdj-oversold")
         elif j > 80:
-            push("sell", 0.25, f"KDJ 超买（J={round(j, 1)}）")
+            push("sell", 0.25, f"KDJ 超买（J={round(j, 1)}）", "state-kdj-overbought")
     return state
 
 
@@ -418,6 +418,66 @@ def hit_rate_of(events: List[Dict[str, Any]], series: Dict[str, Any], horizon: i
     return out
 
 
+def reasons_of(
+    events: List[Dict[str, Any]],
+    state: List[Dict[str, Any]],
+    last: int,
+    tone: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """结论依据：每个规则组只取最新一次，且只取与结论同向的；
+    近 5 根内的反向规则单列为 counter（信号分歧）。口径与原版 reasonsOf 一致。"""
+    reasons: List[Dict[str, Any]] = []
+    counter: List[Dict[str, Any]] = []
+    seen: set = set()
+    for x in range(len(events) - 1, -1, -1):
+        event = events[x]
+        bars_ago = last - event["i"]
+        if bars_ago > 20:
+            break
+        for rule in event["rules"]:
+            group = RULES[rule["id"]]["group"]
+            item = {
+                "id": rule["id"],
+                "group": group,
+                "side": rule["side"],
+                "weight": rule["weight"],
+                "text": rule["text"],
+                "date": event["date"],
+                "bars_ago": bars_ago,
+            }
+            if tone != "hold" and rule["side"] != tone:
+                if bars_ago <= 5 and len(counter) < 2:
+                    counter.append(item)
+                continue
+            if group in seen:
+                continue
+            seen.add(group)
+            reasons.append(item)
+    for item in state:
+        if tone != "hold" and item["side"] != tone:
+            continue
+        if item["group"] in seen:
+            continue
+        seen.add(item["group"])
+        reasons.append(dict(item))
+    reasons.sort(key=lambda it: (-it["weight"], it["bars_ago"]))
+    return reasons[:6], counter
+
+
+def baseline_hit_rate(series: Dict[str, Any], horizon: int = 10, start: int = 60) -> Dict[str, Any]:
+    """同一区间内"随便哪天买入、持有 horizon 根"的胜率，用来给事件胜率兜底参照。"""
+    closes = series["close"]
+    values = [closes[i + horizon] / closes[i] - 1 for i in range(start, len(closes) - horizon)]
+    if not values:
+        return {"count": 0, "win_rate": None, "avg_pct": None}
+    wins = sum(1 for v in values if v > 0)
+    return {
+        "count": len(values),
+        "win_rate": round(wins / len(values), 3),
+        "avg_pct": round(sum(values) / len(values) * 100, 2),
+    }
+
+
 def analyze(bars: Sequence[Dict[str, float]], horizon: int = 10, *, kdj_rules: bool = True) -> Dict[str, Any]:
     if not bars or len(bars) < 2:
         raise ValueError("K 线数据不足，无法计算买卖点")
@@ -443,6 +503,7 @@ def analyze(bars: Sequence[Dict[str, float]], horizon: int = 10, *, kdj_rules: b
 
     score = js_round(max(-10.0, min(10.0, timing * TIMING_SHARE + stance * STANCE_SHARE)), 1)
     key, label, tone = _verdict_of(score)
+    reasons, counter = reasons_of(events, state, last, tone)
 
     return {
         "as_of": bars[last]["t"],
@@ -455,6 +516,9 @@ def analyze(bars: Sequence[Dict[str, float]], horizon: int = 10, *, kdj_rules: b
         "last_buy": last_signal_of(events, series, "buy"),
         "last_sell": last_signal_of(events, series, "sell"),
         "stats": hit_rate_of(events, series, horizon),
+        "baseline": baseline_hit_rate(series, horizon),
+        "reasons": reasons,
+        "counter": counter,
         "indicators": {
             "ma5": _r(series["ma5"][last]),
             "ma20": _r(series["ma20"][last]),
@@ -494,6 +558,10 @@ class SignalRow:
     last_sell: Optional[Dict[str, Any]] = None
     win_rate: Optional[float] = None
     avg_pct: Optional[float] = None
+    events_n: Optional[int] = None
+    base_win_rate: Optional[float] = None
+    reasons: List[Dict[str, Any]] = field(default_factory=list)
+    counter: List[Dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
@@ -512,17 +580,36 @@ def _fmt(value: Optional[float], suffix: str = "") -> str:
     return "—" if value is None else f"{value}{suffix}"
 
 
+def _gap(price: Optional[float], level: Optional[float]) -> str:
+    """价格相对关键位的百分比，正数在上方、负数在下方，省得读者自己减。"""
+    if not _fin(price) or not _fin(level) or not level:
+        return "—"
+    return f"{(price / level - 1) * 100:+.1f}%"
+
+
+def _wr_cell(row: "SignalRow") -> str:
+    """胜率带样本数和基准，避免一个孤零零的百分比被当成常态优势。"""
+    if row.win_rate is None:
+        return "—"
+    cell = f"{row.win_rate * 100:.0f}%"
+    detail = []
+    if row.events_n:
+        detail.append(f"{row.events_n} 次")
+    if row.base_win_rate is not None:
+        detail.append(f"基准 {row.base_win_rate * 100:.0f}%")
+    return f"{cell}（{'／'.join(detail)}）" if detail else cell
+
+
 def build_signal_table(rows: List[SignalRow]) -> str:
     """把逐只体检结果渲染成一段可直接嵌进日报的 Markdown。"""
     lines = [
         "## 🧪 技术面体检（dsh-stock-signal 规则）",
         "",
         "口径：MA5/MA20 死区 0.1%、MACD 死区 0.05%、事件按 5/10/20 根衰减、"
-        "总分 = 择时 × 0.7 + 趋势 × 1；评分 ≥ +1.5 为买入信号，≤ −1.5 为卖出信号。",
-        "**只作技术面参考，不构成操作指令**：510880 二年回测中买入信号 5 日胜率 62%（基准 49%），"
-        "10 日优势消失，卖出信号偏早、容易砍在反弹上。",
+        "总分 = 择时 × 0.7 + 趋势 × 1；评分 ≥ +1.5 为买入信号，≤ −1.5 为卖出信号。"
+        "「距 MA20/MA60」为现价相对该线的百分比，正数在上方。",
         "",
-        "| 标的 | 现价 | 评分 | 结论 | MA20 | MA60 | 最近买点 | 最近卖点 | 事件 10 日胜率 |",
+        "| 标的 | 现价 | 评分 | 结论 | 距 MA20 | 距 MA60 | 最近买点 | 最近卖点 | 事件胜率（10 日） |",
         "|---|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:
@@ -532,20 +619,47 @@ def build_signal_table(rows: List[SignalRow]) -> str:
         buy = "—" if not row.last_buy else f"{row.last_buy['date']}（{row.last_buy['bars_ago']}根前）"
         sell = "—" if not row.last_sell else f"{row.last_sell['date']}（{row.last_sell['bars_ago']}根前）"
         if row.last_buy and row.last_buy["invalidated"]:
-            buy += " ✗已失效"
+            buy += "✗"
         if row.last_sell and row.last_sell["invalidated"]:
-            sell += " ✗已失效"
-        wr = "—" if row.win_rate is None else f"{row.win_rate * 100:.0f}%"
+            sell += "✗"
         lines.append(
             f"| {_label(row)} | {_fmt(row.price)} | {_fmt(row.score)} | {row.verdict or '—'} | "
-            f"{_fmt(row.ma20)} | {_fmt(row.ma60)} | {buy} | {sell} | {wr} |"
+            f"{_gap(row.price, row.ma20)} | {_gap(row.price, row.ma60)} | {buy} | {sell} | {_wr_cell(row)} |"
         )
     lines.append("")
     notes = _signal_notes(rows)
     if notes:
         lines.extend(notes)
         lines.append("")
+    verdict_note = _edge_note(rows)
+    if verdict_note:
+        lines.append(f"> {verdict_note}")
+    lines.append("> 只作技术面参考，不构成操作指令。红利类标的的基本面锚是股息率分位，这一栏只当定时器："
+                 "评分回到 0 以上或收复 MA20 即视为提示失效。")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _edge_note(rows: List[SignalRow]) -> str:
+    """让数据自己说话：本组事件胜率相对基准到底有没有超额。"""
+    pairs = [
+        (r, r.win_rate - r.base_win_rate)
+        for r in rows
+        if not r.error and r.win_rate is not None and r.base_win_rate is not None
+    ]
+    if not pairs:
+        return ""
+    best = max(pairs, key=lambda item: item[1])
+    avg = sum(edge for _, edge in pairs) / len(pairs)
+    if best[1] < 0.03:
+        return (
+            f"本组事件胜率与基准基本持平（平均 {avg * 100:+.1f} 个百分点，"
+            f"最好的一只 {best[0].name} 也只有 {best[1] * 100:+.1f} 个百分点），"
+            "说明这套规则在这几只上没有可验证的超额，只当状态描述用。"
+        )
+    return (
+        f"本组里 {best[0].name}（{best[0].code}）事件胜率高出基准 {best[1] * 100:+.1f} 个百分点，"
+        f"其余平均 {avg * 100:+.1f}；超额只出现在个别标的上，不要外推。"
+    )
 
 
 def _signal_notes(rows: List[SignalRow]) -> List[str]:
@@ -559,27 +673,23 @@ def _signal_notes(rows: List[SignalRow]) -> List[str]:
     return notes
 
 
+def _reason_text(item: Dict[str, Any]) -> str:
+    ago = item.get("bars_ago") or 0
+    return item["text"] if not ago else f"{item['text']}，{ago} 根前"
+
+
 def _hint_for(row: SignalRow) -> str:
-    price, ma20, ma60 = row.price, row.ma20, row.ma60
-    if price is None:
-        return ""
-    if row.is_sell:
-        parts = ["技术面评分偏空"]
-        if _fin(ma20) and price < ma20:
-            parts.append("已跌破 MA20")
-        if _fin(ma60):
-            parts.append("价在 MA60 之上" if price > ma60 else "价在 MA60 之下")
-        if row.last_sell and not row.last_sell["invalidated"]:
-            parts.append(f"最近卖点 {row.last_sell['date']} 尚未失效")
-        return "、".join(parts) + "。只作提醒，不覆盖你自己的持有逻辑。"
-    if row.score is not None and row.score >= 1.5:
-        parts = ["技术面评分偏多"]
-        if _fin(ma20) and price > ma20:
-            parts.append("站上 MA20")
-        if row.last_buy and not row.last_buy["invalidated"]:
-            parts.append(f"最近买点 {row.last_buy['date']} 仍有效")
-        return "、".join(parts) + "。"
-    return "技术面无明确方向，继续按既定策略走。"
+    """结论的依据链：谁在喊、喊了多久、有没有人反对。"""
+    parts: List[str] = []
+    if row.reasons:
+        parts.append("依据 " + "；".join(_reason_text(it) for it in row.reasons[:3]))
+    if row.counter:
+        parts.append("分歧：近 " + str(row.counter[0].get("bars_ago") or 0) + " 根出现" + row.counter[0]["text"])
+    if row.last_sell and not row.last_sell["invalidated"] and row.is_sell:
+        parts.append(f"最近卖点 {row.last_sell['date']} 仍未失效")
+    if row.last_buy and not row.last_buy["invalidated"] and not row.is_sell and (row.score or 0) >= 1.5:
+        parts.append(f"最近买点 {row.last_buy['date']} 仍未失效")
+    return "；".join(parts) + "。" if parts else "技术面无明确信号。"
 
 
 # ── 与日报流水线的接线 ──────────────────────────────────────────────
@@ -660,7 +770,11 @@ def build_section(
         stats_buy = reading["stats"]["buy"]
         row.win_rate = stats_buy.get("win_rate")
         row.avg_pct = stats_buy.get("avg_pct")
-        row.extra = {"as_of": reading["as_of"], "stats": reading["stats"]}
+        row.events_n = stats_buy.get("count")
+        row.base_win_rate = reading.get("baseline", {}).get("win_rate")
+        row.reasons = list(reading.get("reasons") or [])
+        row.counter = list(reading.get("counter") or [])
+        row.extra = {"as_of": reading["as_of"], "stats": reading["stats"], "baseline": reading.get("baseline")}
         rows.append(row)
     if not rows:
         return ""
