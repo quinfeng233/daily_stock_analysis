@@ -580,3 +580,88 @@ def _hint_for(row: SignalRow) -> str:
             parts.append(f"最近买点 {row.last_buy['date']} 仍有效")
         return "、".join(parts) + "。"
     return "技术面无明确方向，继续按既定策略走。"
+
+
+# ── 与日报流水线的接线 ──────────────────────────────────────────────
+def fetch_bars(manager: Any, code: str, days: int = 420) -> List[Dict[str, Any]]:
+    """从项目的数据源管理器取日线，转成算法需要的 bar 列表。"""
+    df, _source = manager.get_daily_data(code, days=days)
+    if df is None or len(df) == 0:
+        return []
+    rows = df.to_dict("records")
+    bars: List[Dict[str, Any]] = []
+    for rec in rows:
+        close = float(rec.get("close", 0) or 0)
+        if close <= 0:
+            continue
+        bars.append(
+            {
+                "t": str(rec.get("date", ""))[:10],
+                "o": float(rec.get("open", 0) or 0),
+                "h": float(rec.get("high", 0) or 0),
+                "l": float(rec.get("low", 0) or 0),
+                "c": close,
+                "v": float(rec.get("volume", 0) or 0),
+            }
+        )
+    return bars
+
+
+def build_section(
+    manager: Any,
+    codes: Sequence[str],
+    names: Optional[Dict[str, str]] = None,
+    *,
+    days: int = 420,
+    cache: Optional[Dict[str, Any]] = None,
+    max_codes: int = 8,
+    kdj_rules: bool = True,
+) -> str:
+    """取数 + 分析 + 渲染。任何单只失败都只影响它自己那一行，整体失败返回空串。
+
+    ``cache`` 由调用方持有（比如挂到 pipeline 实例上），同一轮里重复调用不会重复取数。
+    """
+    names = names or {}
+    cache = cache if cache is not None else {}
+    rows: List[SignalRow] = []
+    seen: set = set()
+    for raw_code in codes:
+        code = str(raw_code or "")
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        if len(rows) >= max_codes:
+            break
+        row = SignalRow(code=code, name=names.get(code, code))
+        cached = cache.get(code)
+        reading = cached.get("reading") if isinstance(cached, dict) else None
+        error = cached.get("error") if isinstance(cached, dict) else None
+        if reading is None and error is None:
+            try:
+                bars = fetch_bars(manager, code, days=days)
+                if len(bars) < 60:
+                    error = f"有效 K 线仅 {len(bars)} 根"
+                else:
+                    reading = analyze(bars, 10, kdj_rules=kdj_rules)
+            except Exception:  # noqa: BLE001 — 取数失败不该拖垮日报
+                error = "取数失败"
+            cache[code] = {"reading": reading, "error": error}
+        if error:
+            row.error = error
+            rows.append(row)
+            continue
+        row.price = reading["price"]
+        row.score = reading["score"]
+        row.verdict = reading["verdict_label"]
+        row.ma20 = reading["indicators"]["ma20"]
+        row.ma60 = reading["indicators"]["ma60"]
+        row.last_buy = reading["last_buy"]
+        row.last_sell = reading["last_sell"]
+        stats_buy = reading["stats"]["buy"]
+        row.win_rate = stats_buy.get("win_rate")
+        row.avg_pct = stats_buy.get("avg_pct")
+        row.extra = {"as_of": reading["as_of"], "stats": reading["stats"]}
+        rows.append(row)
+    if not rows:
+        return ""
+    return build_signal_table(rows)

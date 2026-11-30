@@ -4826,7 +4826,42 @@ class StockAnalysisPipeline:
         """Generate aggregate report with backward-compatible notifier fallback."""
         generator = getattr(self.notifier, "generate_aggregate_report", None)
         if callable(generator):
-            return generator(results, report_type)
-        if report_type == ReportType.BRIEF and hasattr(self.notifier, "generate_brief_report"):
-            return self.notifier.generate_brief_report(results)
-        return self.notifier.generate_dashboard_report(results)
+            report = generator(results, report_type)
+        elif report_type == ReportType.BRIEF and hasattr(self.notifier, "generate_brief_report"):
+            report = self.notifier.generate_brief_report(results)
+        else:
+            report = self.notifier.generate_dashboard_report(results)
+        return self._attach_technical_section(report, results)
+
+    def _attach_technical_section(self, report: str, results: List[AnalysisResult]) -> str:
+        """在聚合报告后追加「技术面体检」段落（dsh-stock-signal 规则移植）。
+
+        段落是纯本地计算 + 独立取数，失败一律静默跳过，绝不影响报告主流程。
+        关闭方式：环境变量 ENABLE_TECHNICAL_SIGNAL=false。
+        """
+        if not report:
+            return report
+        import os as _os
+        if _os.getenv("ENABLE_TECHNICAL_SIGNAL", "true").strip().lower() in {"0", "false", "no", "off"}:
+            return report
+        if "技术面体检" in report:
+            return report
+        try:
+            from src.stock_signal import build_section
+
+            codes = [str(getattr(item, "code", "") or "") for item in (results or [])]
+            names = {
+                str(getattr(item, "code", "") or ""): str(getattr(item, "name", "") or "")
+                for item in (results or [])
+            }
+            cache = getattr(self, "_technical_signal_cache", None)
+            if cache is None:
+                cache = {}
+                self._technical_signal_cache = cache
+            section = build_section(getattr(self, "fetcher_manager", None), codes, names, cache=cache)
+            if not section:
+                return report
+            return report.rstrip() + "\n\n---\n\n" + section.rstrip() + "\n"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("技术面体检段落生成失败（已忽略）：%s", exc)
+            return report
