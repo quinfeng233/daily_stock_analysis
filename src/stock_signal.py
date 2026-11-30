@@ -478,6 +478,126 @@ def baseline_hit_rate(series: Dict[str, Any], horizon: int = 10, start: int = 60
     }
 
 
+
+def _structural_levels(series: Dict[str, Any], last: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """价格上下方最近的结构位，容差与去重规则照原版。"""
+    price = series["close"][last]
+    raw_support = [
+        {"label": "MA20", "price": series["ma20"][last]},
+        {"label": "MA60", "price": series["ma60"][last]},
+        {"label": "10 日低点", "price": series["low10"][last]},
+        {"label": "布林下轨", "price": series["boll_lower"][last]},
+    ]
+    raw_resist = [
+        {"label": "20 日高点", "price": series["high20"][last]},
+        {"label": "布林上轨", "price": series["boll_upper"][last]},
+    ]
+    supports = [x for x in raw_support if _fin(x["price"]) and x["price"] < price]
+    resistances = [x for x in raw_resist if _fin(x["price"]) and x["price"] > price]
+
+    def dedupe(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for item in items:
+            if any(abs(o["price"] - item["price"]) < max(0.01, price * 0.002) for o in out):
+                continue
+            out.append(dict(item))
+        return out[:3]
+
+    s_sorted = sorted(supports, key=lambda x: -x["price"])
+    r_sorted = sorted(resistances, key=lambda x: x["price"])
+    return dedupe(s_sorted), dedupe(r_sorted)
+
+
+def _targets_of(items: List[Dict[str, Any]], price: float, atr_now: float, direction: str, digits: int = 3) -> List[Dict[str, Any]]:
+    sign = 1 if direction == "up" else -1
+    structure = [
+        {"label": x["label"], "price": js_round(x["price"], digits)}
+        for x in items
+        if sign * (x["price"] - price) > price * 0.008
+    ][:3]
+    candidates = list(structure)
+    nearest = abs(structure[0]["price"] - price) if structure else float("inf")
+    if nearest > atr_now * 2:
+        candidates.append({"label": "1.5×ATR", "price": js_round(price + sign * atr_now * 1.5, digits)})
+    candidates.sort(key=lambda x: (x["price"] - price) * sign)
+    targets = candidates[:2]
+    if len(targets) < 2:
+        if not targets:
+            targets.append({"label": "3×ATR", "price": js_round(price + sign * atr_now * 3, digits)})
+        else:
+            span = max(abs(targets[0]["price"] - price) * 1.05, atr_now * 3)
+            targets.append({"label": "3×ATR", "price": js_round(price + sign * span, digits)})
+    return targets
+
+
+def derive_levels(series: Dict[str, Any], last: int, last_buy: Optional[Dict[str, Any]],
+                  last_sell: Optional[Dict[str, Any]], tone: str) -> Dict[str, Any]:
+    """可执行价位层（照原版 deriveLevels）：买区/减仓区、止损、两个目标。
+
+    原版用 2 位小数，ETF 价格量级在 1~4 元，这里用 3 位，避免 1.247 被抹成 1.25。
+    """
+    price = series["close"][last]
+    atr_now = series["atr"][last] if _fin(series["atr"][last]) else price * 0.02
+    supports, resistances = _structural_levels(series, last)
+    anchor_buy = last_buy if (last_buy and not last_buy.get("invalidated") and last_buy.get("bars_ago", 99) <= 10) else None
+    anchor_sell = last_sell if (last_sell and not last_sell.get("invalidated") and last_sell.get("bars_ago", 99) <= 10) else None
+    out: Dict[str, Any] = {"mode": tone, "zone": None, "zone_label": None, "stop": None,
+                           "stop_label": None, "targets": [], "supports": supports, "resistances": resistances}
+
+    if tone == "buy":
+        floor_raw = supports[0]["price"] if supports else price - atr_now * 1.5
+        floor = max(floor_raw, price - atr_now * 1.5)
+        anchor_low = None
+        if anchor_buy:
+            i = anchor_buy["index"]
+            nxt = series["low"][i + 1] if i + 1 < len(series["low"]) and _fin(series["low"][i + 1]) else series["low"][i]
+            anchor_low = min(series["low"][i], nxt)
+        low_edge = min(floor, floor if anchor_low is None else max(anchor_low, floor - atr_now))
+        out["zone"] = {"low": js_round(low_edge, 3), "high": js_round(max(price, low_edge), 3)}
+        out["zone_label"] = "参考买区"
+        swing = series["low10"][last] if _fin(series["low10"][last]) else price - atr_now * 2
+        out["stop"] = js_round(min(swing, low_edge) - atr_now * 0.3, 3)
+        out["stop_label"] = "跌破止损"
+        out["targets"] = _targets_of(resistances, price, atr_now, "up")
+    elif tone == "sell":
+        ceiling_raw = resistances[0]["price"] if resistances else price + atr_now * 1.5
+        ceiling = min(ceiling_raw, price + atr_now * 1.5)
+        anchor_high = None
+        if anchor_sell:
+            i = anchor_sell["index"]
+            nxt = series["high"][i + 1] if i + 1 < len(series["high"]) and _fin(series["high"][i + 1]) else series["high"][i]
+            anchor_high = max(series["high"][i], nxt)
+        high_edge = max(price, min(ceiling, ceiling if anchor_high is None else max(anchor_high, ceiling + atr_now)))
+        out["zone"] = {"low": js_round(price, 3), "high": js_round(high_edge, 3)}
+        out["zone_label"] = "减仓区"
+        out["stop"] = js_round(high_edge + atr_now * 0.3, 3)
+        out["stop_label"] = "站回即失效"
+        out["targets"] = _targets_of(supports, price, atr_now, "down")
+    else:
+        floor = supports[0]["price"] if supports else price - atr_now * 1.5
+        out["zone"] = {"low": js_round(min(floor, price), 3), "high": js_round(price, 3)}
+        out["zone_label"] = "观察区间"
+        swing = series["low10"][last] if _fin(series["low10"][last]) else floor
+        out["stop"] = js_round(min(floor, swing) - atr_now * 0.3, 3)
+        out["stop_label"] = "下破离场"
+        out["targets"] = _targets_of(resistances, price, atr_now, "up")
+    if out["zone"] and out["zone"]["low"] > out["zone"]["high"]:
+        out["zone"] = {"low": out["zone"]["high"], "high": out["zone"]["low"]}
+    return out
+
+
+def _levels_text(levels: Dict[str, Any]) -> str:
+    if not levels or not levels.get("zone"):
+        return ""
+    zone = levels["zone"]
+    parts = [f"{levels['zone_label']} {zone['low']}–{zone['high']}"]
+    if levels.get("stop") is not None:
+        parts.append(f"{levels['stop_label']} {levels['stop']}")
+    if levels.get("targets"):
+        parts.append("目标 " + " / ".join(str(x["price"]) for x in levels["targets"]))
+    return "价位：" + "，".join(parts)
+
+
 def analyze(bars: Sequence[Dict[str, float]], horizon: int = 10, *, kdj_rules: bool = True) -> Dict[str, Any]:
     if not bars or len(bars) < 2:
         raise ValueError("K 线数据不足，无法计算买卖点")
@@ -504,6 +624,8 @@ def analyze(bars: Sequence[Dict[str, float]], horizon: int = 10, *, kdj_rules: b
     score = js_round(max(-10.0, min(10.0, timing * TIMING_SHARE + stance * STANCE_SHARE)), 1)
     key, label, tone = _verdict_of(score)
     reasons, counter = reasons_of(events, state, last, tone)
+    last_buy = last_signal_of(events, series, "buy")
+    last_sell = last_signal_of(events, series, "sell")
 
     return {
         "as_of": bars[last]["t"],
@@ -513,8 +635,8 @@ def analyze(bars: Sequence[Dict[str, float]], horizon: int = 10, *, kdj_rules: b
         "verdict_label": label,
         "tone": tone,
         "state": state,
-        "last_buy": last_signal_of(events, series, "buy"),
-        "last_sell": last_signal_of(events, series, "sell"),
+        "last_buy": last_buy,
+        "last_sell": last_sell,
         "stats": hit_rate_of(events, series, horizon),
         "baseline": baseline_hit_rate(series, horizon),
         "reasons": reasons,
@@ -530,10 +652,11 @@ def analyze(bars: Sequence[Dict[str, float]], horizon: int = 10, *, kdj_rules: b
             "boll_lower": _r(series["boll_lower"][last]),
             "atr": _r(series["atr"][last]),
         },
-        "levels": {
+        "structure": {
             "support": _r(series["low10"][last]),
             "resistance": _r(series["high20"][last]),
         },
+        "levels": derive_levels(series, last, last_buy, last_sell, tone),
         "events": len(events),
     }
 
@@ -563,6 +686,7 @@ class SignalRow:
     base_avg_pct: Optional[float] = None
     reasons: List[Dict[str, Any]] = field(default_factory=list)
     counter: List[Dict[str, Any]] = field(default_factory=list)
+    levels: Dict[str, Any] = field(default_factory=dict)
     error: Optional[str] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
@@ -608,7 +732,7 @@ def build_signal_table(rows: List[SignalRow]) -> str:
         "",
         "口径：MA5/MA20 死区 0.1%、MACD 死区 0.05%、事件按 5/10/20 根衰减、"
         "总分 = 择时 × 0.7 + 趋势 × 1；评分 ≥ +1.5 为买入信号，≤ −1.5 为卖出信号。"
-        "「距 MA20/MA60」为现价相对该线的百分比，正数在上方。",
+        "「距 MA20/MA60」为现价相对该线的百分比，正数在上方；每只下面的价位行由结构位 + ATR 推出来，是区间不是挂单价。",
         "",
         "| 标的 | 现价 | 评分 | 结论 | 距 MA20 | 距 MA60 | 最近买点 | 最近卖点 | 事件胜率（10 日） |",
         "|---|---|---|---|---|---|---|---|---|",
@@ -628,6 +752,10 @@ def build_signal_table(rows: List[SignalRow]) -> str:
             f"{_gap(row.price, row.ma20)} | {_gap(row.price, row.ma60)} | {buy} | {sell} | {_wr_cell(row)} |"
         )
     lines.append("")
+    cross = _cross_note(rows)
+    if cross:
+        lines.append(f"> {cross}")
+        lines.append("")
     notes = _signal_notes(rows)
     if notes:
         lines.extend(notes)
@@ -636,7 +764,8 @@ def build_signal_table(rows: List[SignalRow]) -> str:
     if verdict_note:
         lines.append(f"> {verdict_note}")
     lines.append("> 只作技术面参考，不构成操作指令。红利类标的的基本面锚是股息率分位，这一栏只当定时器："
-                 "评分回到 0 以上或收复 MA20 即视为提示失效。")
+                 "评分回到 0 以上或收复 MA20 即视为提示失效。样本取最近约 700 根日线（近 3 年），"
+                 "换了窗口基准就变、上面这句超额结论会翻脸，只对当前窗口成立。")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -668,6 +797,25 @@ def _edge_note(rows: List[SignalRow]) -> str:
     )
 
 
+def _cross_note(rows: List[SignalRow]) -> str:
+    """组合层横向：谁最接近转多、谁中期位置最好，单只视角看不出来。"""
+    ok = [r for r in rows if not r.error and r.score is not None]
+    if len(ok) < 2:
+        return ""
+    best = max(ok, key=lambda r: r.score)
+    above = [r for r in ok if _fin(r.price) and _fin(r.ma60) and r.ma60 and r.price > r.ma60]
+    parts = [f"按评分 {_label(best)} 最好（{best.score}，{best.verdict}）"]
+    if above:
+        top = max(above, key=lambda r: r.price / r.ma60 - 1)
+        parts.append(
+            f"中期位置只有 {'、'.join(_label(r) for r in above)} 还站在 MA60 上方，"
+            f"最高的 {_label(top)} 高出 {(top.price / top.ma60 - 1) * 100:+.1f}%"
+        )
+    else:
+        parts.append("三只都在 MA60 之下，中期趋势没修复")
+    return "横向：" + "；".join(parts) + "。"
+
+
 def _signal_notes(rows: List[SignalRow]) -> List[str]:
     notes: List[str] = []
     for row in rows:
@@ -695,11 +843,14 @@ def _hint_for(row: SignalRow) -> str:
         parts.append(f"最近卖点 {row.last_sell['date']} 仍未失效")
     if row.last_buy and not row.last_buy["invalidated"] and not row.is_sell and (row.score or 0) >= 1.5:
         parts.append(f"最近买点 {row.last_buy['date']} 仍未失效")
+    levels = _levels_text(row.levels)
+    if levels:
+        parts.append(levels)
     return "；".join(parts) + "。" if parts else "技术面无明确信号。"
 
 
 # ── 与日报流水线的接线 ──────────────────────────────────────────────
-def fetch_bars(manager: Any, code: str, days: int = 420) -> List[Dict[str, Any]]:
+def fetch_bars(manager: Any, code: str, days: int = 550) -> List[Dict[str, Any]]:
     """从项目的数据源管理器取日线，转成算法需要的 bar 列表。"""
     df, _source = manager.get_daily_data(code, days=days)
     if df is None or len(df) == 0:
@@ -728,7 +879,7 @@ def build_section(
     codes: Sequence[str],
     names: Optional[Dict[str, str]] = None,
     *,
-    days: int = 420,
+    days: int = 550,
     cache: Optional[Dict[str, Any]] = None,
     max_codes: int = 8,
     kdj_rules: bool = True,
@@ -781,6 +932,7 @@ def build_section(
         row.base_avg_pct = reading.get("baseline", {}).get("avg_pct")
         row.reasons = list(reading.get("reasons") or [])
         row.counter = list(reading.get("counter") or [])
+        row.levels = dict(reading.get("levels") or {})
         row.extra = {"as_of": reading["as_of"], "stats": reading["stats"], "baseline": reading.get("baseline")}
         rows.append(row)
     if not rows:
